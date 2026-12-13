@@ -1,6 +1,6 @@
 {
   "meta": {
-    "host": "spark-a681",
+    "host": "dgx-spark-gb10",
     "platform": "Linux-7.0.0-1025-nvidia-aarch64-with-glibc2.39",
     "python": "3.12.3",
     "n_blocks": 3,

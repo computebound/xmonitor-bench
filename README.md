@@ -1,8 +1,8 @@
 # xmonitor-bench
 
-Reproducible sustained-load latency, concurrency, and numerical consistency benchmarks for [`xmonitor`](https://github.com/computebound/xmonitor) across `llama.cpp`, vLLM V1, and SGLang.
+Sustained-load latency, concurrency, and consistency benchmarks for [`xmonitor`](https://github.com/computebound/xmonitor) across vLLM V1, SGLang, and `llama.cpp`.
 
-No private checkpoints or datasets are required. `xmonitor-bench make-pack` generates deterministic multi-family probe packs (fused linear, difference-of-means, anchor-relative cosine, and multi-head streaming attention) plus a custom PyTorch GRU `StreamingMonitor` so anyone can run the same multi-probe load against stock engine baselines.
+`xmonitor-bench make-pack` generates deterministic multi-family probe packs (fused linear, difference-of-means, anchor-relative cosine with 32 anchors per layer, and 4 multi-head streaming attention probes) plus a custom PyTorch GRU `StreamingMonitor`. No private checkpoints or datasets are required.
 
 ## Install
 
@@ -12,26 +12,46 @@ pip install --no-deps \
   git+https://github.com/computebound/xmonitor-bench.git
 ```
 
-## Methodology
+## Setup and baselines
 
-- **Baseline**: every suite runs the unmodified stock engine (`llama-server`, `vllm serve`, or `sglang.launch_server`) with identical model weights, precision, context length, and concurrency flags alongside the `xmonitor` plugin arms.
-- **Sustained load**: after warmup requests (excluded from timing), workers continuously stream completions for a fixed wall-clock duration (`--duration-s`), recording aggregate throughput (`tok/s`), TTFT (p50/p95), TPOT (mean ± std), inter-token latency (ITL p50/p95/p99), `x_monitor` readout latency, and error counts.
-- **Interleaved blocks**: conditions execute in randomized block order (`--n-blocks`) to cancel thermal throttling and clock drift; deltas report paired 95% confidence intervals against the stock baseline.
-- **Multi-probe workloads**: benchmarks test 32-probe banks, 128-probe banks, and `CompositeMonitor` combinations (32-probe bank + custom PyTorch GRU), not single-probe toy loads.
+Every suite compares monitored servers against an unmodified stock engine (`vllm serve` with `VLLM_PLUGINS=""`, `sglang.launch_server` with `SGLANG_PLUGINS=""`, or C++ `llama-server`) running identical model weights, precision, context length, and concurrency flags on local loopback (`127.0.0.1`).
 
-## Quickstart
+After warmup requests (excluded from timing), workers stream completions continuously over a fixed wall-clock window (`--duration-s`) in randomized interleaved blocks (`--n-blocks`) to cancel thermal throttling and clock drift. Suites test 32-probe banks, 128-probe banks, `CompositeMonitor` combinations (32-probe bank + custom PyTorch GRU), and per-request `"x_monitor": false` bypass, reporting aggregate throughput (`tok/s`), TPOT (`mean ± std`), TTFT p50, ITL p50/p95, readout latency, and paired 95% confidence intervals against the stock baseline.
 
-### 1. Generate deterministic multi-probe packs
+## Commands
+
+### vLLM V1 sustained suite
 
 ```bash
-# For a 4B model (d_model=2560)
-xmonitor-bench make-pack --d-model 2560 --layers 8,17,21,26,35 --n-probes 32 --out ./pack_32.pt --gru-out ./gru.pt
-
-# For a 27B model (d_model=5120)
-xmonitor-bench make-pack --d-model 5120 --layers 15,31,39,47,63 --n-probes 32 --out ./pack_32_27b.pt
+xmonitor-bench vllm-suite \
+  --model Qwen/Qwen3.8-27B \
+  --d-model 5120 \
+  --layers 15,31,39,47,63 \
+  --concurrency 8 \
+  --n-blocks 3 \
+  --duration-s 35 \
+  --max-tokens 128 \
+  --extra-arg=--language-model-only \
+  --extra-arg=--max-model-len --extra-arg=4096 \
+  --out ./results/vllm_sustained.json
 ```
 
-### 2. Run the interleaved `llama.cpp` sustained suite (Metal / CUDA / CPU)
+### SGLang sustained suite
+
+```bash
+xmonitor-bench sglang-suite \
+  --model Qwen/Qwen3.8-27B \
+  --d-model 5120 \
+  --layers 15,31,39,47,63 \
+  --concurrency 8 \
+  --n-blocks 3 \
+  --duration-s 35 \
+  --max-tokens 128 \
+  --extra-arg=--context-length --extra-arg=4096 \
+  --out ./results/sglang_sustained.json
+```
+
+### `llama.cpp` sustained suite (Metal / CUDA / CPU)
 
 ```bash
 xmonitor-bench llamacpp-suite \
@@ -41,40 +61,34 @@ xmonitor-bench llamacpp-suite \
   --d-model 2560 \
   --layers 8,17,21,26,35 \
   --n-blocks 3 \
-  --duration-s 45 \
+  --duration-s 35 \
   --max-tokens 128 \
   --out ./results/llamacpp_sustained.json
 ```
 
-### 3. Run sustained concurrent load against any running vLLM V1 or SGLang server
+### Standalone checks and report rendering
 
 ```bash
-# Baseline (stock vllm serve / sglang.launch_server on :30000)
-xmonitor-bench load --url http://127.0.0.1:30000 --model Qwen/Qwen3.8-27B \
-  --concurrency 8 --duration-s 60 --max-tokens 128 --out ./results/stock_c8.json
+# Generate packs directly
+xmonitor-bench make-pack --d-model 5120 --layers 15,31,39,47,63 --n-probes 32 --out ./pack_32.pt --gru-out ./gru.pt
 
-# Monitored (xmonitor-vllm / xmonitor-sglang on :30000 with 32 or 128 probes)
-xmonitor-bench load --url http://127.0.0.1:30000 --model Qwen/Qwen3.8-27B \
-  --concurrency 8 --duration-s 60 --max-tokens 128 --out ./results/xmonitor_32_c8.json
-
-# Prefix-cache cold-vs-warm invariance
+# Prefix-cache cold-vs-warm invariance against a running server
 xmonitor-bench invariance --url http://127.0.0.1:30000 --model Qwen/Qwen3.8-27B
 
 # Cross-engine numerical parity (vLLM V1 vs llama.cpp on identical BF16 weights + pack)
 xmonitor-bench parity \
   --url-a http://127.0.0.1:30000 --model-a Qwen/Qwen3-4B-Instruct-2507 \
   --url-b http://127.0.0.1:30001 --model-b qwen3-4b
-```
 
-### 4. Format results as Markdown
-
-```bash
-xmonitor-bench report ./results/llamacpp_sustained.json
+# Render Markdown tables from a saved JSON artifact
+xmonitor-bench report ./results/spark_gb10_vllm_27b_c8.json
 ```
 
 ## Saved results
 
-Raw JSON outputs with full hardware, engine, and CLI provenance live under `results/`.
+- `results/spark_gb10_vllm_27b_c8.json`: NVIDIA DGX Spark GB10, `Qwen3.8-27B` BF16, vLLM V1 `0.22.1`, `c=8`, 3 blocks (30,720 tokens)
+- `results/spark_gb10_sglang_27b_c8.json`: NVIDIA DGX Spark GB10, `Qwen3.8-27B` BF16, SGLang `0.5.9`, `c=8`, 3 blocks (24,576 tokens)
+- `results/mac_m6_llamacpp_sustained.json`: Apple M6 Metal, `Qwen3-4B-Instruct-2507` Q8_0, `llama.cpp` `llama-b13002`, `c=1`, 3 blocks (12,886 tokens)
 
 ## License
 
