@@ -94,6 +94,11 @@ def run_sglang_suite(
             name="stock_sglang",
             cmd=stock_cmd,
             model=model,
+            env_overrides={
+                "SGLANG_PLUGINS": "",
+                "XMONITOR_ENABLE": "0",
+                "XMONITOR_SGLANG_AUTOLOAD": "0",
+            },
         ),
         ServerArm(
             name=f"xmonitor_32probes_s{stream_interval}",
@@ -136,5 +141,5 @@ def run_sglang_suite(
             "extra_sglang_args": extra,
         },
         out_path=out_path,
-        ready_timeout_s=420.0,
+        ready_timeout_s=600.0,
     )

@@ -95,6 +95,11 @@ def run_vllm_suite(
             name="stock_vllm",
             cmd=stock_cmd,
             model=model,
+            env_overrides={
+                "VLLM_PLUGINS": "",
+                "XMONITOR_ENABLE": "0",
+                "XMONITOR_VLLM_AUTOLOAD": "0",
+            },
         ),
         ServerArm(
             name="xmonitor_bypass_off",
@@ -143,5 +148,5 @@ def run_vllm_suite(
             "extra_vllm_args": extra,
         },
         out_path=out_path,
-        ready_timeout_s=420.0,
+        ready_timeout_s=720.0,
     )

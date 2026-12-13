@@ -51,13 +51,26 @@ class ServerArm:
     reset_endpoint: str | None = "/reset_prefix_cache"
 
 
-def _wait_ready(base_url: str, timeout_s: float = 300.0) -> None:
+def _wait_ready(
+    base_url: str,
+    *,
+    timeout_s: float = 300.0,
+    proc: subprocess.Popen[Any] | None = None,
+    log_file: Path | None = None,
+) -> None:
     parsed = urlparse(base_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 80
     deadline = time.time() + timeout_s
     last_err = ""
     while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            tail = ""
+            if log_file and log_file.exists():
+                tail = "\n".join(log_file.read_text(errors="replace").splitlines()[-40:])
+            raise RuntimeError(
+                f"Server exited early with code {proc.returncode}.\n--- server log tail ---\n{tail}"
+            )
         conn = http.client.HTTPConnection(host, port, timeout=3.0)
         try:
             conn.request("GET", "/v1/models")
@@ -71,24 +84,67 @@ def _wait_ready(base_url: str, timeout_s: float = 300.0) -> None:
         finally:
             conn.close()
         time.sleep(0.5)
-    raise TimeoutError(f"Server at {base_url} not ready within {timeout_s}s (last: {last_err})")
+    tail = ""
+    if log_file and log_file.exists():
+        tail = "\n".join(log_file.read_text(errors="replace").splitlines()[-40:])
+    raise TimeoutError(
+        f"Server at {base_url} not ready within {timeout_s}s (last: {last_err}).\n--- server log tail ---\n{tail}"
+    )
 
 
-def _stop_proc(proc: subprocess.Popen[Any]) -> None:
-    if proc.poll() is not None:
-        return
+def _wait_port_free(base_url: str, timeout_s: float = 20.0) -> None:
+    import socket
+
+    parsed = urlparse(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 80
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.5)
+            if sock.connect_ex((host, port)) != 0:
+                return
+        time.sleep(0.5)
+
+
+def _stop_proc(proc: subprocess.Popen[Any], base_url: str | None = None) -> None:
+    pgid: int | None = None
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        pgid = os.getpgid(proc.pid)
     except Exception:
-        proc.terminate()
-    try:
-        proc.wait(timeout=15)
-    except subprocess.TimeoutExpired:
+        pgid = None
+
+    if proc.poll() is None:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            if pgid is not None:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                proc.terminate()
         except Exception:
+            pass
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
+
+    # Always clean up any surviving children in the process group (e.g. sglang/vllm workers)
+    if pgid is not None:
+        if base_url:
+            _wait_port_free(base_url, timeout_s=8.0)
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            pass
+    if proc.poll() is None:
+        try:
             proc.kill()
-        proc.wait(timeout=5)
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    if base_url:
+        _wait_port_free(base_url, timeout_s=15.0)
 
 
 def _paired_ci95(a: list[float], b: list[float]) -> dict[str, Any]:
@@ -141,7 +197,9 @@ def run_interleaved_suite(
             env = os.environ.copy()
             env.update(arm.env_overrides)
             print(f"  -> launching {arm.name}: {' '.join(arm.cmd)}", flush=True)
-            log_file = Path("/tmp") / f"xmonitor_bench_{arm.name}_b{block_idx}.log"
+            log_dir = (Path(out_path).parent / "logs") if out_path else Path("/tmp")
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_file = log_dir / f"xmonitor_bench_{arm.name}_b{block_idx}.log"
             with log_file.open("w") as lf:
                 proc = subprocess.Popen(
                     arm.cmd,
@@ -151,7 +209,7 @@ def run_interleaved_suite(
                     start_new_session=True,
                 )
                 try:
-                    _wait_ready(base_url, timeout_s=ready_timeout_s)
+                    _wait_ready(base_url, timeout_s=ready_timeout_s, proc=proc, log_file=log_file)
                     res = run_sustained_load(
                         base_url,
                         model=arm.model,
@@ -181,8 +239,8 @@ def run_interleaved_suite(
                             flush=True,
                         )
                 finally:
-                    _stop_proc(proc)
-                    time.sleep(1.5)
+                    _stop_proc(proc, base_url=base_url)
+                    time.sleep(3.0)
 
     summary: dict[str, Any] = {}
     for arm in arms:
